@@ -45,6 +45,7 @@
     <item name="toggle_batch_mode" type="id" />
     <item name="btn_mode_paired" type="id" />
     <item name="btn_mode_independent" type="id" />
+    <item name="btn_mode_5seed" type="id" />
     <item name="txt_batch_mode_desc" type="id" />
 
     <!-- Batch class individual clear buttons -->

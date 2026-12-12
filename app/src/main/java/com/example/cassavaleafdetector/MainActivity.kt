@@ -157,6 +157,7 @@ class MainActivity : AppCompatActivity() {
     private var txtBatchThresholdValue: TextView? = null
     private var batchConfidenceThreshold: Float = 0.60f
     private var isIndependentMode: Boolean = false
+    private var batchMode: Int = 1 // 1: Paired, 2: Independent, 3: 5-Seed Average
     private var toggleBatchMode: MaterialButtonToggleGroup? = null
     private var txtBatchModeDesc: TextView? = null
     private var seekSingleThreshold: SeekBar? = null
@@ -431,12 +432,19 @@ class MainActivity : AppCompatActivity() {
             if (isChecked) {
                 when (checkedId) {
                     R.id.btn_mode_paired -> {
+                        batchMode = 1
                         isIndependentMode = false
                         txtBatchModeDesc?.text = "Mode 1 (Paired): Both models evaluated on the same image subset accepted by the Enhanced model."
                     }
                     R.id.btn_mode_independent -> {
+                        batchMode = 2
                         isIndependentMode = true
                         txtBatchModeDesc?.text = "Mode 2 (Independent): Models evaluated independently on images exceeding their own threshold. Reports coverage metrics."
+                    }
+                    R.id.btn_mode_5seed -> {
+                        batchMode = 3
+                        isIndependentMode = false
+                        txtBatchModeDesc?.text = "Mode 3 (5-Seed Average): Evaluates 5 seed models (42, 123, 626, 819, 999) and calculates Mean ± Std for all metrics."
                     }
                 }
             }
@@ -1024,6 +1032,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (batchMode == 3) {
+            runBatchTest5Seed(totalImages)
+            return
+        }
+
         btnRunBatchTest?.isEnabled = false
         progressBatch?.visibility = View.VISIBLE
         layoutBatchResults?.visibility = View.GONE
@@ -1207,7 +1220,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    data class StatSummary(
+        val mean: Double,
+        val std: Double
+    )
+
+    data class SeedMetricsResult(
+        val seed: Int,
+        val basePath: String,
+        val enhPath: String,
+        val baseMetrics: Metrics,
+        val enhMetrics: Metrics,
+        val evaluatedCount: Int,
+        val skippedLowConf: Int,
+        val skippedNonCassava: Int
+    )
+
     companion object {
+        fun computeMean(values: List<Double>): Double {
+            if (values.isEmpty()) return 0.0
+            return values.sum() / values.size
+        }
+
+        fun computeSampleStd(values: List<Double>, mean: Double): Double {
+            if (values.size <= 1) return 0.0
+            val sumSq = values.sumOf { (it - mean) * (it - mean) }
+            return Math.sqrt(sumSq / (values.size - 1))
+        }
+
+        fun computeStat(values: List<Double>): StatSummary {
+            val mean = computeMean(values)
+            val std = computeSampleStd(values, mean)
+            return StatSummary(mean, std)
+        }
+
         /**
          * Calculates multi-class confusion matrix and comprehensive evaluation metrics:
          *
@@ -1471,6 +1517,365 @@ class MainActivity : AppCompatActivity() {
         txtBatchMetrics?.text = resultText
     }
 
+    /**
+     * Executes multi-seed batch evaluation across all 5 seeds (42, 123, 626, 819, 999).
+     * Computes sample statistics (Mean ± Std), Field Deltas, and Welch's t-test on MCC.
+     */
+    private fun runBatchTest5Seed(totalImages: Int) {
+        btnRunBatchTest?.isEnabled = false
+        progressBatch?.visibility = View.VISIBLE
+        layoutBatchResults?.visibility = View.GONE
+
+        cameraExecutor.execute {
+            val seeds = listOf(42, 123, 626, 819, 999)
+            val seedResults = mutableListOf<SeedMetricsResult>()
+            var skippedNonCassava = 0
+            val thresholdPercent = (batchConfidenceThreshold * 100).toInt()
+
+            for (seed in seeds) {
+                val basePath = classifier.getBaseModelPathForSeed(seed)
+                val enhPath = classifier.getEnhancedModelPathForSeed(seed)
+                val baseSize = classifier.getAssetSizeKb(basePath)
+                val enhSize = classifier.getAssetSizeKb(enhPath)
+
+                val baseInterp = classifier.loadInterpreter(basePath)
+                val enhInterp = classifier.loadInterpreter(enhPath)
+
+                val seedBasePreds = mutableListOf<Int>()
+                val seedEnhPreds = mutableListOf<Int>()
+                val seedGroundTruths = mutableListOf<Int>()
+                var seedSkippedLowConf = 0
+                var currentSeedNonCassava = 0
+
+                for ((classIndex, uris) in batchImages) {
+                    for (uri in uris) {
+                        try {
+                            val bitmap = decodeAndCorrectOrientation(uri) ?: continue
+                            val gatekeeperResult = classifier.checkGatekeeper(bitmap)
+                            if (!gatekeeperResult.isCassava) {
+                                currentSeedNonCassava++
+                                continue
+                            }
+
+                            val baseRes = classifier.runInterpreter(baseInterp, bitmap, baseSize)
+                            val enhRes = classifier.runInterpreter(enhInterp, bitmap, enhSize)
+
+                            if (baseRes != null && enhRes != null) {
+                                if (enhRes.confidence >= batchConfidenceThreshold) {
+                                    seedBasePreds.add(baseRes.index)
+                                    seedEnhPreds.add(enhRes.index)
+                                    seedGroundTruths.add(classIndex)
+                                } else {
+                                    seedSkippedLowConf++
+                                }
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                        }
+                    }
+                }
+
+                baseInterp?.close()
+                enhInterp?.close()
+
+                skippedNonCassava = currentSeedNonCassava
+
+                if (seedEnhPreds.isNotEmpty()) {
+                    val evalCount = seedEnhPreds.size
+                    val covPct = (evalCount.toDouble() / totalImages.coerceAtLeast(1)) * 100.0
+                    val baseMetrics = calculateMetrics(seedBasePreds, seedGroundTruths, 5, evalCount, covPct)
+                    val enhMetrics = calculateMetrics(seedEnhPreds, seedGroundTruths, 5, evalCount, covPct)
+
+                    seedResults.add(
+                        SeedMetricsResult(
+                            seed = seed,
+                            basePath = basePath,
+                            enhPath = enhPath,
+                            baseMetrics = baseMetrics,
+                            enhMetrics = enhMetrics,
+                            evaluatedCount = evalCount,
+                            skippedLowConf = seedSkippedLowConf,
+                            skippedNonCassava = currentSeedNonCassava
+                        )
+                    )
+                }
+            }
+
+            if (seedResults.isEmpty()) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "All $totalImages image(s) were excluded from 5-seed evaluation.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    btnRunBatchTest?.isEnabled = true
+                    progressBatch?.visibility = View.GONE
+                }
+                return@execute
+            }
+
+            val baseAcc = computeStat(seedResults.map { it.baseMetrics.accuracy })
+            val enhAcc = computeStat(seedResults.map { it.enhMetrics.accuracy })
+
+            val basePrec = computeStat(seedResults.map { it.baseMetrics.precision })
+            val enhPrec = computeStat(seedResults.map { it.enhMetrics.precision })
+
+            val baseRec = computeStat(seedResults.map { it.baseMetrics.recall })
+            val enhRec = computeStat(seedResults.map { it.enhMetrics.recall })
+
+            val baseTnr = computeStat(seedResults.map { it.baseMetrics.tnr })
+            val enhTnr = computeStat(seedResults.map { it.enhMetrics.tnr })
+
+            val baseF1 = computeStat(seedResults.map { it.baseMetrics.f1Score })
+            val enhF1 = computeStat(seedResults.map { it.enhMetrics.f1Score })
+
+            val baseMacroF1 = computeStat(seedResults.map { it.baseMetrics.macroF1 })
+            val enhMacroF1 = computeStat(seedResults.map { it.enhMetrics.macroF1 })
+
+            val baseMcc = computeStat(seedResults.map { it.baseMetrics.mcc })
+            val enhMcc = computeStat(seedResults.map { it.enhMetrics.mcc })
+
+            val nSeeds = seedResults.size
+            val vBase = if (nSeeds > 0) (baseMcc.std * baseMcc.std) / nSeeds else 0.0
+            val vEnh = if (nSeeds > 0) (enhMcc.std * enhMcc.std) / nSeeds else 0.0
+            val tDenom = Math.sqrt(vBase + vEnh)
+            val welchT = if (tDenom > 1e-9) (enhMcc.mean - baseMcc.mean) / tDenom else 0.0
+
+            val dfDenom = if (nSeeds > 1) {
+                ((vBase * vBase) / (nSeeds - 1)) + ((vEnh * vEnh) / (nSeeds - 1))
+            } else 0.0
+            val welchDf = if (dfDenom > 1e-9) Math.pow(vBase + vEnh, 2.0) / dfDenom else 0.0
+
+            val sPooled = if (nSeeds > 1) {
+                Math.sqrt(((nSeeds - 1) * baseMcc.std * baseMcc.std + (nSeeds - 1) * enhMcc.std * enhMcc.std) / (2 * nSeeds - 2))
+            } else 0.0
+            val cohenD = if (sPooled > 1e-9) (enhMcc.mean - baseMcc.mean) / sPooled else 0.0
+
+            val allGroundTruths = batchImages.filter { it.value.isNotEmpty() }.keys.sorted()
+            val activeClassNames = allGroundTruths.map { index ->
+                when (index) {
+                    0 -> "CBB"
+                    1 -> "CBSD"
+                    2 -> "CGM"
+                    3 -> "CMD"
+                    4 -> "Healthy"
+                    else -> "Class $index"
+                }
+            }
+            val activeInfo = if (allGroundTruths.size == 5) {
+                "All 5 Classes (CBB, CBSD, CGM, CMD, Healthy)"
+            } else {
+                "${allGroundTruths.size}/5 Classes (${activeClassNames.joinToString(", ")})"
+            }
+
+            val avgEvalCount = (seedResults.map { it.evaluatedCount }.average()).toInt()
+            val avgCovPct = seedResults.map { it.baseMetrics.coveragePercent }.average()
+
+            val meanBaseMetrics = Metrics(
+                accuracy = baseAcc.mean,
+                precision = basePrec.mean,
+                recall = baseRec.mean,
+                tpr = baseRec.mean,
+                tnr = baseTnr.mean,
+                f1Score = baseF1.mean,
+                macroF1 = baseMacroF1.mean,
+                mcc = baseMcc.mean,
+                confusionMatrix = emptyList(),
+                coverageCount = avgEvalCount,
+                coveragePercent = avgCovPct
+            )
+            val meanEnhMetrics = Metrics(
+                accuracy = enhAcc.mean,
+                precision = enhPrec.mean,
+                recall = enhRec.mean,
+                tpr = enhRec.mean,
+                tnr = enhTnr.mean,
+                f1Score = enhF1.mean,
+                macroF1 = enhMacroF1.mean,
+                mcc = enhMcc.mean,
+                confusionMatrix = emptyList(),
+                coverageCount = avgEvalCount,
+                coveragePercent = avgCovPct
+            )
+
+            runOnUiThread {
+                val perSeedBreakdown = formatPerSeedBreakdown(seedResults, totalImages)
+                displayBatchResults5Seed(
+                    baseAcc = baseAcc,
+                    enhAcc = enhAcc,
+                    baseMcc = baseMcc,
+                    enhMcc = enhMcc,
+                    basePrec = basePrec,
+                    enhPrec = enhPrec,
+                    baseRec = baseRec,
+                    enhRec = enhRec,
+                    baseTnr = baseTnr,
+                    enhTnr = enhTnr,
+                    baseF1 = baseF1,
+                    enhF1 = enhF1,
+                    baseMacroF1 = baseMacroF1,
+                    enhMacroF1 = enhMacroF1,
+                    welchT = welchT,
+                    welchDf = welchDf,
+                    cohenD = cohenD,
+                    total = totalImages,
+                    skippedNonCassava = skippedNonCassava,
+                    confidenceThreshold = batchConfidenceThreshold,
+                    activeClassesInfo = activeInfo,
+                    seedResults = seedResults,
+                    perSeedBreakdown = perSeedBreakdown
+                )
+                saveBatchHistory(
+                    totalImages,
+                    meanBaseMetrics,
+                    meanEnhMetrics,
+                    activeInfo,
+                    "Mode 3 (5-Seed Average)",
+                    perSeedBreakdown
+                )
+                btnRunBatchTest?.isEnabled = true
+                progressBatch?.visibility = View.GONE
+                Toast.makeText(
+                    this@MainActivity,
+                    "5-Seed Batch Test completed (${seedResults.size} seeds evaluated)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun formatPerSeedBreakdown(
+        seedResults: List<SeedMetricsResult>,
+        total: Int
+    ): String {
+        val sb = StringBuilder()
+        for ((idx, sr) in seedResults.withIndex()) {
+            val covPct = (sr.evaluatedCount.toDouble() / total.coerceAtLeast(1)) * 100.0
+            sb.append(
+                String.format(
+                    Locale.US,
+                    "SEED %d (Accepted: %d/%d [%.1f%%] | Low-conf excluded: %d)\n",
+                    sr.seed, sr.evaluatedCount, total, covPct, sr.skippedLowConf
+                )
+            )
+            sb.append("  Base Model:\n")
+            sb.append(String.format(Locale.US, "    • Accuracy:           %.2f%%\n", sr.baseMetrics.accuracy * 100))
+            sb.append(String.format(Locale.US, "    • Precision:          %.2f%%\n", sr.baseMetrics.precision * 100))
+            sb.append(String.format(Locale.US, "    • Recall (Sens.):     %.2f%%\n", sr.baseMetrics.recall * 100))
+            sb.append(String.format(Locale.US, "    • True Positive Rate: %.2f%%\n", sr.baseMetrics.tpr * 100))
+            sb.append(String.format(Locale.US, "    • Specificity (TNR):  %.2f%%\n", sr.baseMetrics.tnr * 100))
+            sb.append(String.format(Locale.US, "    • F1 Score:           %.2f%%\n", sr.baseMetrics.f1Score * 100))
+            sb.append(String.format(Locale.US, "    • Macro F1:           %.2f%%\n", sr.baseMetrics.macroF1 * 100))
+            sb.append(String.format(Locale.US, "    • MCC:                %.4f\n", sr.baseMetrics.mcc))
+            sb.append("  Enhanced Model (D-CLAHE):\n")
+            sb.append(String.format(Locale.US, "    • Accuracy:           %.2f%%\n", sr.enhMetrics.accuracy * 100))
+            sb.append(String.format(Locale.US, "    • Precision:          %.2f%%\n", sr.enhMetrics.precision * 100))
+            sb.append(String.format(Locale.US, "    • Recall (Sens.):     %.2f%%\n", sr.enhMetrics.recall * 100))
+            sb.append(String.format(Locale.US, "    • True Positive Rate: %.2f%%\n", sr.enhMetrics.tpr * 100))
+            sb.append(String.format(Locale.US, "    • Specificity (TNR):  %.2f%%\n", sr.enhMetrics.tnr * 100))
+            sb.append(String.format(Locale.US, "    • F1 Score:           %.2f%%\n", sr.enhMetrics.f1Score * 100))
+            sb.append(String.format(Locale.US, "    • Macro F1:           %.2f%%\n", sr.enhMetrics.macroF1 * 100))
+            sb.append(String.format(Locale.US, "    • MCC:                %.4f", sr.enhMetrics.mcc))
+            if (idx < seedResults.size - 1) {
+                sb.append("\n----------------------------------------\n")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun displayBatchResults5Seed(
+        baseAcc: StatSummary,
+        enhAcc: StatSummary,
+        baseMcc: StatSummary,
+        enhMcc: StatSummary,
+        basePrec: StatSummary,
+        enhPrec: StatSummary,
+        baseRec: StatSummary,
+        enhRec: StatSummary,
+        baseTnr: StatSummary,
+        enhTnr: StatSummary,
+        baseF1: StatSummary,
+        enhF1: StatSummary,
+        baseMacroF1: StatSummary,
+        enhMacroF1: StatSummary,
+        welchT: Double,
+        welchDf: Double,
+        cohenD: Double,
+        total: Int,
+        skippedNonCassava: Int,
+        confidenceThreshold: Float,
+        activeClassesInfo: String,
+        seedResults: List<SeedMetricsResult>,
+        perSeedBreakdown: String
+    ) {
+        layoutBatchResults?.visibility = View.VISIBLE
+        val thresholdPercent = (confidenceThreshold * 100).toInt()
+
+        val modelsResolved = seedResults.joinToString("\n") { sr ->
+            "• Seed ${sr.seed}: Base: ${sr.basePath} | Enhanced: ${sr.enhPath}"
+        }
+
+        val summarySection = """
+            ========================================
+            EVALUATION: Mode 3 (5-Seed Average)
+            Multi-Seed Evaluation across 5 Runs
+            (Seeds: 42, 123, 626, 819, 999)
+            ========================================
+            BATCH SUMMARY:
+            • Total Images Uploaded: $total
+            • Evaluated Seeds: ${seedResults.size} / 5
+            • Active Taxonomy Classes: $activeClassesInfo
+            • Confidence Threshold: $thresholdPercent%
+            • Excluded (Not Cassava Leaf < 70%): $skippedNonCassava
+
+            5-SEED STATISTICAL AVERAGE (Mean ± Std):
+            ----------------------------------------
+            Metric                  Base (N=5)               Enhanced D-CLAHE (N=5)   Field Delta (Δ)
+            Accuracy:               ${formatStatPct(baseAcc)}  |  ${formatStatPct(enhAcc)}  ${formatDeltaPp(baseAcc, enhAcc)}
+            MCC:                    ${formatStatDec(baseMcc)}  |  ${formatStatDec(enhMcc)}  ${formatDeltaDec(baseMcc, enhMcc)}
+            Precision:              ${formatStatPct(basePrec)}  |  ${formatStatPct(enhPrec)}  ${formatDeltaPp(basePrec, enhPrec)}
+            Recall (Sensitivity):   ${formatStatPct(baseRec)}  |  ${formatStatPct(enhRec)}  ${formatDeltaPp(baseRec, enhRec)}
+            Specificity (TNR):      ${formatStatPct(baseTnr)}  |  ${formatStatPct(enhTnr)}  ${formatDeltaPp(baseTnr, enhTnr)}
+            F1 Score (Weighted):    ${formatStatPct(baseF1)}  |  ${formatStatPct(enhF1)}  ${formatDeltaPp(baseF1, enhF1)}
+            Macro F1 Score:         ${formatStatPct(baseMacroF1)}  |  ${formatStatPct(enhMacroF1)}  ${formatDeltaPp(baseMacroF1, enhMacroF1)}
+
+            WELCH'S T-TEST ON MCC (Mobile App Evaluation):
+            • Welch's t-statistic: ${String.format(Locale.US, "%.4f", welchT)}
+            • Degrees of Freedom (ν): ${String.format(Locale.US, "%.2f", welchDf)}
+            • Effect Size (Cohen's d): d = ${String.format(Locale.US, "%.2f", cohenD)}
+        """.trimIndent()
+
+        val resultText = buildString {
+            append(summarySection)
+            append("\n\nINDIVIDUAL SEED METRICS (ALL 5 SEEDS):\n")
+            append("========================================\n")
+            append(perSeedBreakdown)
+            append("\n\nMODELS RESOLVED:\n")
+            append("----------------------------------------\n")
+            append(modelsResolved)
+        }
+
+        txtBatchMetrics?.text = resultText
+    }
+
+    private fun formatStatPct(stat: StatSummary): String =
+        String.format(Locale.US, "%.2f%% ± %.2f%%", stat.mean * 100, stat.std * 100)
+
+    private fun formatStatDec(stat: StatSummary): String =
+        String.format(Locale.US, "%.4f ± %.4f", stat.mean, stat.std)
+
+    private fun formatDeltaPp(base: StatSummary, enh: StatSummary): String {
+        val delta = (enh.mean - base.mean) * 100
+        val sign = if (delta >= 0) "+" else ""
+        return String.format(Locale.US, "(Δ = %s%.2f pp)", sign, delta)
+    }
+
+    private fun formatDeltaDec(base: StatSummary, enh: StatSummary): String {
+        val delta = enh.mean - base.mean
+        val sign = if (delta >= 0) "+" else ""
+        return String.format(Locale.US, "(Δ = %s%.4f)", sign, delta)
+    }
+
     private fun formatPercent(value: Double): String = String.format(Locale.US, "%.1f%%", value * 100)
     private fun formatDouble(value: Double): String = String.format(Locale.US, "%.3f", value)
 
@@ -1483,7 +1888,8 @@ class MainActivity : AppCompatActivity() {
         baseMetrics: Metrics,
         enhancedMetrics: Metrics,
         activeClassesInfo: String = "",
-        evaluationMode: String = "Mode 1 (Paired)"
+        evaluationMode: String = "Mode 1 (Paired)",
+        perSeedDetails: String = ""
     ) {
         val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
         val item = BatchHistoryItem(
@@ -1493,7 +1899,8 @@ class MainActivity : AppCompatActivity() {
             baseMetrics = baseMetrics,
             enhancedMetrics = enhancedMetrics,
             activeClassesInfo = activeClassesInfo,
-            evaluationMode = evaluationMode
+            evaluationMode = evaluationMode,
+            perSeedDetails = perSeedDetails
         )
         batchHistoryList.add(0, item)
         saveBatchHistoryToSharedPrefs()
@@ -1510,6 +1917,9 @@ class MainActivity : AppCompatActivity() {
             obj.put("totalImages", h.totalImages)
             obj.put("activeInfo", h.activeClassesInfo)
             obj.put("evalMode", h.evaluationMode)
+            if (h.perSeedDetails.isNotEmpty()) {
+                obj.put("perSeedDetails", h.perSeedDetails)
+            }
 
             val bObj = JSONObject()
             bObj.put("acc", h.baseMetrics.accuracy)
@@ -1609,7 +2019,8 @@ class MainActivity : AppCompatActivity() {
                         baseMetrics = baseMetrics,
                         enhancedMetrics = enhancedMetrics,
                         activeClassesInfo = obj.optString("activeInfo", ""),
-                        evaluationMode = obj.optString("evalMode", "Mode 1 (Paired)")
+                        evaluationMode = obj.optString("evalMode", "Mode 1 (Paired)"),
+                        perSeedDetails = obj.optString("perSeedDetails", "")
                     )
                 )
             }
@@ -1650,14 +2061,29 @@ class MainActivity : AppCompatActivity() {
         val classLine = if (item.activeClassesInfo.isNotEmpty()) "• Tested Classes: ${item.activeClassesInfo}\n" else ""
         val modeLine = "• Evaluation: ${item.evaluationMode}\n"
         val isIndep = item.evaluationMode.contains("Independent", ignoreCase = true)
+        val is5Seed = item.evaluationMode.contains("5-Seed", ignoreCase = true)
         val baseCovLine = if (isIndep && item.baseMetrics.coverageCount > 0) "• Coverage: ${item.baseMetrics.coverageCount}/${item.totalImages} (${formatPercent(item.baseMetrics.coveragePercent / 100.0)})\n" else ""
         val enhCovLine = if (isIndep && item.enhancedMetrics.coverageCount > 0) "• Coverage: ${item.enhancedMetrics.coverageCount}/${item.totalImages} (${formatPercent(item.enhancedMetrics.coveragePercent / 100.0)})\n" else ""
+
+        val deltaAccPp = (item.enhancedMetrics.accuracy - item.baseMetrics.accuracy) * 100
+        val deltaMcc = item.enhancedMetrics.mcc - item.baseMetrics.mcc
+        val deltaF1Pp = (item.enhancedMetrics.macroF1 - item.baseMetrics.macroF1) * 100
+        val deltaHeader = if (is5Seed) {
+            String.format(
+                Locale.US,
+                "\n\nFIELD DELTA (Enhanced vs Base):\n• Accuracy Delta: %+.2f pp\n• Matthews Corr (MCC) Delta: %+.4f\n• Macro F1 Delta: %+.2f pp",
+                deltaAccPp, deltaMcc, deltaF1Pp
+            )
+        } else ""
+
+        val baseTitle = if (is5Seed) "BASE MODEL METRICS (5-SEED MEAN):" else "BASE MODEL METRICS:"
+        val enhTitle = if (is5Seed) "ENHANCED MODEL METRICS (5-SEED MEAN):" else "ENHANCED MODEL METRICS:"
 
         val details = """
             Batch Test Date: ${item.date}
             Total Images: ${item.totalImages}
             $modeLine$classLine
-            BASE MODEL METRICS:
+            $baseTitle
             $baseCovLine• Accuracy: ${formatPercent(item.baseMetrics.accuracy)}
             • Precision: ${formatPercent(item.baseMetrics.precision)}
             • Recall: ${formatPercent(item.baseMetrics.recall)}
@@ -1667,7 +2093,7 @@ class MainActivity : AppCompatActivity() {
             • Macro F1: ${formatPercent(item.baseMetrics.macroF1)}
             • MCC: ${formatDouble(item.baseMetrics.mcc)}
 
-            ENHANCED MODEL METRICS:
+            $enhTitle
             $enhCovLine• Accuracy: ${formatPercent(item.enhancedMetrics.accuracy)}
             • Precision: ${formatPercent(item.enhancedMetrics.precision)}
             • Recall: ${formatPercent(item.enhancedMetrics.recall)}
@@ -1675,8 +2101,10 @@ class MainActivity : AppCompatActivity() {
             • True Negative Rate: ${formatPercent(item.enhancedMetrics.tnr)}
             • F1 Score: ${formatPercent(item.enhancedMetrics.f1Score)}
             • Macro F1: ${formatPercent(item.enhancedMetrics.macroF1)}
-            • MCC: ${formatDouble(item.enhancedMetrics.mcc)}
-        """.trimIndent()
+            • MCC: ${formatDouble(item.enhancedMetrics.mcc)}$deltaHeader
+        """.trimIndent() + if (item.perSeedDetails.isNotEmpty()) {
+            "\n\nINDIVIDUAL SEED METRICS (ALL 5 SEEDS):\n========================================\n${item.perSeedDetails}"
+        } else "" 
 
         val linearLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
