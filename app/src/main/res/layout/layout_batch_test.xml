@@ -460,7 +460,8 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:text="Mode 1 (Paired)"
-                        android:textSize="12sp"
+                        android:textSize="10sp"
+                        android:paddingHorizontal="4dp"
                         android:textAllCaps="false" />
 
                     <Button
@@ -469,8 +470,20 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Mode 2 (Independent)"
-                        android:textSize="12sp"
+                        android:text="Mode 2 (Indep.)"
+                        android:textSize="10sp"
+                        android:paddingHorizontal="4dp"
+                        android:textAllCaps="false" />
+
+                    <Button
+                        android:id="@+id/btn_mode_5seed"
+                        style="?attr/materialButtonOutlinedStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Mode 3 (5-Seed)"
+                        android:textSize="10sp"
+                        android:paddingHorizontal="4dp"
                         android:textAllCaps="false" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
 

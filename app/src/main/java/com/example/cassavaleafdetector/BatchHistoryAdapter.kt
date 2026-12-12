@@ -61,7 +61,8 @@ data class BatchHistoryItem(
     val baseMetrics: Metrics,
     val enhancedMetrics: Metrics,
     val activeClassesInfo: String = "",
-    val evaluationMode: String = "Mode 1 (Paired)"
+    val evaluationMode: String = "Mode 1 (Paired)",
+    val perSeedDetails: String = ""
 )
 
 /**
@@ -91,10 +92,23 @@ class BatchHistoryAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = historyList[position]
         val activeSummary = if (item.activeClassesInfo.isNotEmpty()) " [${item.activeClassesInfo.split(" (").first()}]" else ""
-        val modeSummary = if (item.evaluationMode.contains("Independent", ignoreCase = true)) " [Indep]" else ""
+        val modeSummary = if (item.evaluationMode.contains("Independent", ignoreCase = true)) " [Indep]"
+            else if (item.evaluationMode.contains("5-Seed", ignoreCase = true)) " [5-Seed Avg]"
+            else ""
         holder.txtTitle.text = "Batch Test: ${item.date} (${item.totalImages} images)$activeSummary$modeSummary"
 
-        val details = if (item.evaluationMode.contains("Independent", ignoreCase = true)) {
+        val details = if (item.evaluationMode.contains("5-Seed", ignoreCase = true)) {
+            val deltaAcc = (item.enhancedMetrics.accuracy - item.baseMetrics.accuracy) * 100
+            val deltaMcc = item.enhancedMetrics.mcc - item.baseMetrics.mcc
+            String.format(
+                Locale.US,
+                "5-Seed Avg: Base %.1f%%, Enh %.1f%% (Δ = %+.1f pp, ΔMCC = %+.4f)",
+                item.baseMetrics.accuracy * 100,
+                item.enhancedMetrics.accuracy * 100,
+                deltaAcc,
+                deltaMcc
+            )
+        } else if (item.evaluationMode.contains("Independent", ignoreCase = true)) {
             String.format(
                 Locale.US,
                 "Base: %.1f%% (Cov: %.1f%%) | Enh: %.1f%% (Cov: %.1f%%)",
